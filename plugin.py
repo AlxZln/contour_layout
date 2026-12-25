@@ -1,16 +1,19 @@
 import os
 import traceback
 
+from qgis.PyQt import sip
 from qgis.PyQt.QtCore import Qt, pyqtSignal
 from qgis.PyQt.QtGui import QColor, QIcon
 from qgis.PyQt.QtWidgets import QAction, QMenu, QToolButton
 from qgis.core import (
     Qgis, QgsCsException, QgsGeometry, QgsMessageLog, QgsPointLocator,
-    QgsProject, QgsVectorLayer,
+    QgsPrintLayout, QgsProject, QgsVectorLayer,
 )
 from qgis.gui import QgsMapTool, QgsRubberBand, QgsSnapIndicator
 
 from .layout import create_layout, selected_geometry, validate_polygon
+from .legend_dialog import LEGEND_TITLE, LegendDialog
+from .legend_tool import LegendTool
 
 
 TITLE = "Макет по контуру"
@@ -102,6 +105,7 @@ class ContourLayout:
         self.iface = iface
         self.canvas = iface.mapCanvas()
         self.previous = None
+        self.placement = None
 
     def initGui(self):
         self.tool = DrawContour(self.canvas)
@@ -133,8 +137,71 @@ class ContourLayout:
             self.actions.append(action)
         self.button.setMenu(menu)
         self.toolbar_action = self.iface.addToolBarWidget(self.button)
+        self.legend_icon = QIcon(os.path.join(os.path.dirname(__file__), "legend.svg"))
+        self.legend_action = QAction(self.legend_icon, LEGEND_TITLE, self.iface.mainWindow())
+        self.legend_action.triggered.connect(lambda: self.show_legends())
+        self.iface.addToolBarIcon(self.legend_action)
+        self.iface.addPluginToMenu(TITLE, self.legend_action)
+        self.iface.layoutDesignerOpened.connect(self.add_designer_action)
+        for designer in self.iface.openLayoutDesigners():
+            self.add_designer_action(designer)
+
+    def add_designer_action(self, designer):
+        if not isinstance(designer.masterLayout(), QgsPrintLayout):
+            return
+        toolbar = designer.layoutToolbar()
+        action = toolbar.addAction(self.legend_icon, LEGEND_TITLE)
+        action.setObjectName("ContourSeparateLegends")
+        action.triggered.connect(lambda: self.show_legends(designer))
+
+    def stop_placement(self):
+        if self.placement is not None and not sip.isdeleted(self.placement):
+            self.placement.stop()
+            self.placement.deleteLater()
+        self.placement = None
+
+    def show_legends(self, current=None):
+        self.stop_placement()
+        self.stop_drawing()
+        project = QgsProject.instance()
+        if not project.layoutManager().printLayouts():
+            self.iface.messageBar().pushWarning(LEGEND_TITLE, "Сначала создайте макет с картой.")
+            return
+        parent = current.window() if current else self.iface.mainWindow()
+        dialog = LegendDialog(project, parent, current.masterLayout() if current else None)
+        try:
+            while dialog.exec_():
+                try:
+                    point = dialog.coordinates()
+                except ValueError as exc:
+                    dialog.count.setText(str(exc))
+                    continue
+                layout = dialog.selected_layout()
+                designer = current
+                if current is None or current.masterLayout().name() != layout.name():
+                    designer = self.iface.openLayoutDesigner(layout)
+                self.placement = LegendTool(designer, dialog.selected_map(),
+                                            dialog.selected_entries(), dialog.gap.value())
+                if point is None:
+                    designer.view().setTool(self.placement)
+                else:
+                    self.placement.place(point)
+                break
+        finally:
+            dialog.deleteLater()
 
     def unload(self):
+        self.stop_placement()
+        self.iface.layoutDesignerOpened.disconnect(self.add_designer_action)
+        for designer in self.iface.openLayoutDesigners():
+            toolbar = designer.layoutToolbar()
+            for action in toolbar.actions():
+                if action.objectName() == "ContourSeparateLegends":
+                    toolbar.removeAction(action)
+                    action.deleteLater()
+        self.iface.removePluginMenu(TITLE, self.legend_action)
+        self.iface.removeToolBarIcon(self.legend_action)
+        self.legend_action.deleteLater()
         self.canvas.destinationCrsChanged.disconnect(self.stop_drawing)
         QgsProject.instance().cleared.disconnect(self.stop_drawing)
         self.stop_drawing()
@@ -162,7 +229,6 @@ class ContourLayout:
 
     def stop_drawing(self):
         if self.canvas.mapTool() == self.tool:
-            from qgis.PyQt import sip
             if self.previous is not None and not sip.isdeleted(self.previous):
                 self.canvas.setMapTool(self.previous)
             else:
