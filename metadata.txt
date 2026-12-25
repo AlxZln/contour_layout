@@ -1,0 +1,13 @@
+[general]
+name=Макет по контуру
+description=Создаёт макет печати с отсечением карты по выделенному полигону или нарисованной границе.
+version=1.0.0
+qgisMinimumVersion=3.44
+qgisMaximumVersion=3.99
+author=Contour Layout
+email=
+category=Vector
+icon=icon.svg
+experimental=False
+deprecated=False
+about=Выделите полигон на активном слое или нарисуйте контур на карте. Плагин впишет его в лист A4 и откроет макет в редакторе QGIS.
