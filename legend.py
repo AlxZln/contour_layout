@@ -64,10 +64,14 @@ def _make_legend(map_item, layer, entry, overrides):
     symbol = symbols[entry.index]
     if str(symbol.data(symbol.RuleKeyRole) or "") != entry.rule:
         raise ValueError("Стиль слоя изменился. Выберите знаки заново.")
-    if symbol.data(Qt.DisplayRole) or isinstance(symbol, QgsSymbolLegendNode):
+    original_label = symbol.data(Qt.DisplayRole)
+    if original_label or isinstance(symbol, QgsSymbolLegendNode):
         QgsLegendRenderer.setNodeLegendStyle(node, Qgis.LegendComponent.Hidden)
-        if not symbol.data(Qt.DisplayRole):
+        if entry.label != original_label:
             QgsMapLayerLegendUtils.setLegendNodeUserLabel(node, entry.index, entry.label)
+    elif entry.label != layer.name():
+        # A continuous ramp uses the layer heading, not a symbol label.
+        node.setCustomProperty("legend/title-label", entry.label)
     QgsMapLayerLegendUtils.setLegendNodeOrder(node, [entry.index])
     model.refreshLayerLegend(node)
 

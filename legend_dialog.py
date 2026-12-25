@@ -1,28 +1,22 @@
-from qgis.PyQt.QtCore import Qt
+from dataclasses import replace
+
+from qgis.PyQt.QtCore import QSignalBlocker, Qt
 from qgis.PyQt.QtGui import QIcon, QPixmap
 from qgis.PyQt.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
+    QAbstractItemView, QComboBox, QDialogButtonBox, QFormLayout,
     QHBoxLayout, QLabel, QPushButton, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QVBoxLayout,
 )
-from qgis.core import QgsLayoutItemMap, QgsLayoutPoint
+from qgis.core import QgsLayoutItemMap
 
 from .legend import map_entries
+from .placement import PositionDialog, millimeters
 
 
 LEGEND_TITLE = "Добавить отдельные легенды"
 
 
-def millimeters(value, maximum):
-    spin = QDoubleSpinBox()
-    spin.setRange(0, maximum)
-    spin.setDecimals(2)
-    spin.setValue(value)
-    spin.setSuffix(" мм")
-    return spin
-
-
-class LegendDialog(QDialog):
+class LegendDialog(PositionDialog):
     def __init__(self, project, parent, current=None):
         super().__init__(parent)
         self.setWindowTitle(LEGEND_TITLE)
@@ -54,25 +48,16 @@ class LegendDialog(QDialog):
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
         self.tree.setUniformRowHeights(True)
+        self.tree.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        self.labels = {}
         box.addWidget(self.tree, 1)
+        box.addWidget(QLabel("Дважды щёлкните по подписи знака, чтобы изменить её."))
 
         options = QFormLayout()
         box.addLayout(options)
         self.gap = millimeters(2, 100)
         options.addRow("Интервал", self.gap)
-        self.mode = QComboBox()
-        self.mode.addItems(["Щелчком на листе", "Координатами от левого верхнего угла"])
-        options.addRow("Точка вставки", self.mode)
-        self.position = QWidget()
-        coords = QHBoxLayout(self.position)
-        coords.setContentsMargins(0, 0, 0, 0)
-        self.page = QComboBox()
-        self.x = millimeters(10, 100000)
-        self.y = millimeters(10, 100000)
-        for text, widget in [("Лист", self.page), ("X", self.x), ("Y", self.y)]:
-            coords.addWidget(QLabel(text))
-            coords.addWidget(widget, 1)
-        box.addWidget(self.position)
+        self.add_position(options, box)
         note = QLabel("Первый знак начнётся в указанной точке. Остальные разместятся "
                       "ниже, с переносом в следующий столбец справа.")
         note.setWordWrap(True)
@@ -84,14 +69,13 @@ class LegendDialog(QDialog):
         box.addWidget(buttons)
         self.layouts.currentIndexChanged.connect(self.load_maps)
         self.maps.currentIndexChanged.connect(self.load_signs)
-        self.tree.itemChanged.connect(self.update_count)
+        self.tree.itemChanged.connect(self.row_changed)
         self.mode.currentIndexChanged.connect(self.update_mode)
         self.update_mode()
         self.load_maps()
 
     def update_mode(self):
         manual = self.mode.currentIndex() == 1
-        self.position.setVisible(manual)
         self.ok.setText("Вставить" if manual else "Указать точку")
 
     def selected_layout(self):
@@ -134,12 +118,25 @@ class LegendDialog(QDialog):
                     parent.setFlags(parent.flags() | Qt.ItemIsAutoTristate | Qt.ItemIsUserCheckable)
                     parent.setExpanded(True)
                 for entry, enabled, preview in entries:
-                    row = QTreeWidgetItem(parent, [entry.label])
+                    label = self.labels.get((item.uuid(), entry), entry.label)
+                    row = QTreeWidgetItem(parent, [label])
+                    row.setFlags(row.flags() | Qt.ItemIsEditable)
+                    row.setData(0, Qt.UserRole, entry)
                     if isinstance(preview, QPixmap):
                         row.setIcon(0, QIcon(preview))
                     row.setCheckState(0, Qt.Checked if enabled else Qt.Unchecked)
                     self.rows.append((row, entry))
         self.tree.blockSignals(False)
+        self.update_count()
+
+    def row_changed(self, row, column):
+        entry = row.data(0, Qt.UserRole)
+        if entry is not None:
+            label = row.text(0).strip() or entry.label
+            if label != row.text(0):
+                with QSignalBlocker(self.tree):
+                    row.setText(0, label)
+            self.labels[(self.selected_map().uuid(), entry)] = label
         self.update_count()
 
     def check_all(self, state):
@@ -150,10 +147,11 @@ class LegendDialog(QDialog):
         self.update_count()
 
     def selected_entries(self):
-        return [entry for row, entry in self.rows if row.checkState(0) == Qt.Checked]
+        return [replace(entry, label=row.text(0)) for row, entry in self.rows
+                if row.checkState(0) == Qt.Checked]
 
     def update_count(self):
-        count = len(self.selected_entries())
+        count = sum(row.checkState(0) == Qt.Checked for row, _ in self.rows)
         if self.maps.count() == 0:
             text = "В макете нет карты"
         elif not self.rows:
@@ -163,13 +161,3 @@ class LegendDialog(QDialog):
         self.count.setText(text)
         self.ok.setEnabled(count > 0 and self.page.count() > 0)
 
-    def coordinates(self):
-        if self.mode.currentIndex() == 0:
-            return None
-        pages = self.selected_layout().pageCollection()
-        page = pages.page(self.page.currentIndex())
-        point = pages.pagePositionToLayoutPosition(
-            self.page.currentIndex(), QgsLayoutPoint(self.x.value(), self.y.value()))
-        if pages.pageAtPoint(point) != page:
-            raise ValueError("Координаты выходят за пределы выбранного листа.")
-        return point

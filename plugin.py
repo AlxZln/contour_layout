@@ -11,9 +11,11 @@ from qgis.core import (
 )
 from qgis.gui import QgsMapTool, QgsRubberBand, QgsSnapIndicator
 
+from .clip_sync import ClipSync
 from .layout import create_layout, selected_geometry, validate_polygon
 from .legend_dialog import LEGEND_TITLE, LegendDialog
 from .legend_tool import LegendTool
+from .map_dialog import MapDialog, MapPlacement
 
 
 TITLE = "Макет по контуру"
@@ -106,11 +108,14 @@ class ContourLayout:
         self.canvas = iface.mapCanvas()
         self.previous = None
         self.placement = None
+        self.pending_map = None
 
     def initGui(self):
+        self.clip_sync = ClipSync(QgsProject.instance())
         self.tool = DrawContour(self.canvas)
         self.tool.completed.connect(self.from_drawing)
         self.tool.canceled.connect(self.stop_drawing)
+        self.tool.deactivated.connect(self.clear_pending_map)
         self.canvas.destinationCrsChanged.connect(self.stop_drawing)
         QgsProject.instance().cleared.connect(self.stop_drawing)
         icon = QIcon(os.path.join(os.path.dirname(__file__), "icon.svg"))
@@ -120,7 +125,7 @@ class ContourLayout:
         self.button.setAutoRaise(True)
         self.button.setIcon(icon)
         self.button.setToolTip(
-            TITLE + " — использовать выделение активного слоя или нарисовать контур"
+            TITLE + " — создать макет или вставить карту в существующий"
         )
         self.button.setPopupMode(QToolButton.MenuButtonPopup)
         self.button.clicked.connect(self.run)
@@ -149,6 +154,7 @@ class ContourLayout:
     def add_designer_action(self, designer):
         if not isinstance(designer.masterLayout(), QgsPrintLayout):
             return
+        self.clip_sync.attach(designer.masterLayout())
         toolbar = designer.layoutToolbar()
         action = toolbar.addAction(self.legend_icon, LEGEND_TITLE)
         action.setObjectName("ContourSeparateLegends")
@@ -191,6 +197,7 @@ class ContourLayout:
             dialog.deleteLater()
 
     def unload(self):
+        self.clip_sync.close()
         self.stop_placement()
         self.iface.layoutDesignerOpened.disconnect(self.add_designer_action)
         for designer in self.iface.openLayoutDesigners():
@@ -213,19 +220,42 @@ class ContourLayout:
         self.toolbar_action.deleteLater()
 
     def run(self):
-        layer = self.iface.activeLayer()
-        if (isinstance(layer, QgsVectorLayer)
-                and layer.geometryType() == Qgis.GeometryType.Polygon
-                and layer.selectedFeatureCount()):
-            self.from_selection()
-        else:
-            self.start_drawing()
+        self.choose_map()
+
+    def from_selection(self):
+        self.choose_map(draw=False)
 
     def start_drawing(self):
-        if self.canvas.mapTool() != self.tool:
-            self.previous = self.canvas.mapTool()
-            self.canvas.setMapTool(self.tool)
+        self.choose_map(draw=True)
+
+    def choose_map(self, draw=None):
+        self.stop_placement()
+        self.stop_drawing()
+        layer = self.iface.activeLayer()
+        count = (layer.selectedFeatureCount() if isinstance(layer, QgsVectorLayer)
+                 and layer.geometryType() == Qgis.GeometryType.Polygon else 0)
+        if draw is False and not count:
+            self.iface.messageBar().pushWarning(TITLE, "Сначала выделите полигоны на активном слое.")
+            return
+        dialog = MapDialog(QgsProject.instance(), self.iface.mainWindow(), count, draw,
+                           self.canvas.scale())
+        try:
+            if not dialog.exec_():
+                return
+            destination = dialog.destination
+            draw = dialog.source.currentIndex() == 1
+        finally:
+            dialog.deleteLater()
+        if not draw:
+            self.build(destination)
+            return
+        self.pending_map = destination
+        self.previous = self.canvas.mapTool()
+        self.canvas.setMapTool(self.tool)
         self.tool.show_help()
+
+    def clear_pending_map(self):
+        self.pending_map = None
 
     def stop_drawing(self):
         if self.canvas.mapTool() == self.tool:
@@ -236,21 +266,34 @@ class ContourLayout:
             self.previous = None
 
     def from_drawing(self, geometry):
+        destination = self.pending_map
         self.stop_drawing()
-        self.build(geometry)
+        if destination is not None:
+            self.build(destination, geometry)
 
-    def from_selection(self):
-        self.stop_drawing()
-        self.build()
-
-    def build(self, geometry=None):
+    def build(self, destination, geometry=None):
         try:
             project = QgsProject.instance()
             crs = self.canvas.mapSettings().destinationCrs()
             if geometry is None:
                 geometry = selected_geometry(self.iface.activeLayer(), crs, project)
-            layout = create_layout(project, geometry, crs, self.canvas.layers())
-            self.iface.openLayoutDesigner(layout)
+            layers = self.canvas.layers()
+            if not layers:
+                raise ValueError("Включите видимость хотя бы одного слоя на карте.")
+            layout = destination.layout
+            if layout is None:
+                layout = create_layout(project, geometry, crs, layers, destination.name)
+                self.iface.openLayoutDesigner(layout)
+                return
+            if sip.isdeleted(layout) or layout not in project.layoutManager().printLayouts():
+                raise ValueError("Выбранный макет больше не существует.")
+            designer = self.iface.openLayoutDesigner(layout)
+            self.placement = MapPlacement(designer, geometry, crs, layers,
+                                          destination, self.clip_sync)
+            if destination.point is None or destination.manual:
+                designer.view().setTool(self.placement)
+            else:
+                self.placement.place(destination.point)
         except (ValueError, QgsCsException) as exc:
             self.iface.messageBar().pushWarning(TITLE, str(exc))
         except Exception as exc:
